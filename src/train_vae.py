@@ -2,146 +2,23 @@
 
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import DataLoader
 import pandas as pd
 import os
 import math
 
-
-class ReturnsDataset(Dataset):
-    def __init__(self, df, rolling_window=60, train_stats=None, is_train=True):
-        self.df = df.copy()
-        self.rolling_window = rolling_window
-        self.is_train = is_train
-
-        if train_stats is None:
-            # compute rolling stats from this data (training mode)
-            self.rolling_means = {}
-            self.rolling_stds = {}
-            for col in df.columns:
-                self.rolling_means[col] = (
-                    df[col]
-                    .shift(1)
-                    .rolling(window=rolling_window, min_periods=1)
-                    .mean()
-                )
-                self.rolling_stds[col] = (
-                    df[col].shift(1).rolling(window=rolling_window, min_periods=1).std()
-                )
-            self.train_stats = {
-                "means": pd.DataFrame(self.rolling_means),
-                "stds": pd.DataFrame(self.rolling_stds),
-            }
-        else:
-            # use provided training stats (validation mode)
-            self.train_stats = train_stats
-            self.rolling_means = {col: train_stats["means"][col] for col in df.columns}
-            self.rolling_stds = {col: train_stats["stds"][col] for col in df.columns}
-
-        self.X, self.normalized_df = self._normalize(df)
-
-    def _normalize(self, df):
-        X_norm = df.copy()
-
-        for col in df.columns:
-            if self.is_train:
-                # training: compute rolling stats ending at t-1 (shift(1) prevents look-ahead)
-                rolling_mean = (
-                    df[col]
-                    .shift(1)
-                    .rolling(window=self.rolling_window, min_periods=1)
-                    .mean()
-                )
-                rolling_std = (
-                    df[col]
-                    .shift(1)
-                    .rolling(window=self.rolling_window, min_periods=1)
-                    .std()
-                )
-            else:
-                # validation/test: calculate rolling stats but seed with training stats
-                rolling_mean = (
-                    df[col]
-                    .shift(1)
-                    .rolling(window=self.rolling_window, min_periods=1)
-                    .mean()
-                )
-                rolling_std = (
-                    df[col]
-                    .shift(1)
-                    .rolling(window=self.rolling_window, min_periods=1)
-                    .std()
-                )
-
-                # use the last training stats to fill the nan values at the start of the validation set
-                last_train_mean = self.rolling_means[col].iloc[-1]
-                last_train_std = self.rolling_stds[col].iloc[-1]
-
-                rolling_mean = rolling_mean.fillna(last_train_mean)
-                rolling_std = rolling_std.fillna(last_train_std)
-
-            # normalize: (x_t - mean_{t-1}) / std_{t-1}
-            X_norm[col] = (df[col] - rolling_mean) / (rolling_std + 1e-6)
-
-        # clip extreme values (handles distribution shift without overfitting)
-        X_norm = X_norm.clip(-10, 10)
-        X_norm = X_norm.dropna().reset_index(drop=True)
-
-        return torch.tensor(X_norm.values, dtype=torch.float32), X_norm
-
-    def __len__(self):
-        return self.X.shape[0]
-
-    def __getitem__(self, idx):
-        return self.X[idx]
-
-
-class VAE(nn.Module):
-    def __init__(self, input_dim, latent_dim=3, hidden_dims=[64, 32], dropout=0.2):
-        super().__init__()
-        # encoder
-        layers = []
-        prev_dim = input_dim
-        for h in hidden_dims:
-            layers.append(nn.Linear(prev_dim, h))
-            layers.append(nn.ReLU())
-            layers.append(nn.Dropout(dropout))
-            prev_dim = h
-        self.encoder = nn.Sequential(*layers)
-        self.mu_layer = nn.Linear(prev_dim, latent_dim)
-        self.logvar_layer = nn.Linear(prev_dim, latent_dim)
-
-        # decoder
-        layers = []
-        prev_dim = latent_dim
-        for h in reversed(hidden_dims):
-            layers.append(nn.Linear(prev_dim, h))
-            layers.append(nn.ReLU())
-            layers.append(nn.Dropout(dropout))
-            prev_dim = h
-        layers.append(nn.Linear(prev_dim, input_dim))
-        self.decoder = nn.Sequential(*layers)
-
-    def reparameterize(self, mu, logvar):
-        std = torch.exp(0.5 * logvar)
-        eps = torch.randn_like(std)
-        return mu + eps * std
-
-    def forward(self, x):
-        h = self.encoder(x)
-        mu = self.mu_layer(h)
-        logvar = self.logvar_layer(h)
-        z = self.reparameterize(mu, logvar)
-        x_recon = self.decoder(z)
-        return x_recon, mu, logvar, z
+from src.models.VAE import VAE
+from src.data.returns_dataset import ReturnsDataset
 
 
 # loss function
-def vae_loss(recon_x, x, mu, logvar, beta=1.0):
-    # MSE per sample
+def vae_loss(recon_x, x, mu, logvar, beta=1.0, free_bits=1.0):
     recon_loss = nn.MSELoss(reduction="mean")(recon_x, x)
-    # KL divergence per sample
-    kl_loss = -0.5 * torch.mean(1 + logvar - mu.pow(2) - logvar.exp())
+    kl_per_dim = (
+        -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp(), dim=0) / x.size(0)
+    )
+    kl_per_dim = torch.clamp(kl_per_dim, min=free_bits)
+    kl_loss = torch.sum(kl_per_dim)
     return recon_loss + beta * kl_loss, recon_loss.item(), kl_loss.item()
 
 
@@ -182,6 +59,39 @@ def train(
 
     # create training dataset and get its normalization stats
     train_dataset = ReturnsDataset(train_df, rolling_window=60, is_train=True)
+
+    # After creating train_dataset, add this:
+    print("\n=== DATA DIAGNOSTICS ===")
+    print(f"Input dimension: {train_dataset.X.shape[1]}")
+    print(f"Normalized data stats:")
+    print(f"  Mean: {train_dataset.X.mean():.6f}")
+    print(f"  Std: {train_dataset.X.std():.6f}")
+    print(f"  Min: {train_dataset.X.min():.6f}")
+    print(f"  Max: {train_dataset.X.max():.6f}")
+
+    # Check correlation structure
+    import numpy as np
+
+    corr_matrix = np.corrcoef(train_dataset.X.numpy().T)
+    print(f"\nCorrelation structure:")
+    print(
+        f"  Mean correlation: {np.mean(corr_matrix[np.triu_indices_from(corr_matrix, k=1)]):.4f}"
+    )
+    print(
+        f"  Max correlation: {np.max(corr_matrix[np.triu_indices_from(corr_matrix, k=1)]):.4f}"
+    )
+    print(
+        f"  Min correlation: {np.min(corr_matrix[np.triu_indices_from(corr_matrix, k=1)]):.4f}"
+    )
+
+    # Check if data is too simple
+    # from sklearn.decomposition import PCA
+
+    # pca = PCA(n_components=10)
+    # pca.fit(train_dataset.X.numpy())
+    # print(f"\nPCA explained variance (first 10 components):")
+    # print(f"  {pca.explained_variance_ratio_}")
+    # print(f"  Cumulative: {np.cumsum(pca.explained_variance_ratio_)}")
 
     # create validation dataset using training stats
     val_dataset = ReturnsDataset(
@@ -227,7 +137,9 @@ def train(
             batch = batch.to(DEVICE)
             optimizer.zero_grad()
             recon, mu, logvar, _ = model(batch)
-            loss, recon_l, kl_l = vae_loss(recon, batch, mu, logvar, beta)
+            loss, recon_l, kl_l = vae_loss(
+                recon, batch, mu, logvar, beta, free_bits=1.0
+            )  # ← ADD free_bits
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
@@ -300,15 +212,15 @@ if __name__ == "__main__":
 
     vae_model, train_df_stats = train(
         csv_file,
-        latent_dim=3,
-        hidden_dims=[64, 32],
-        dropout=0.5,  # increased dropout to reduce overfitting
+        latent_dim=2,
+        hidden_dims=[8],
+        dropout=0.0,
         batch_size=32,
         lr=1e-4,
         epochs=1000,
         save_path="checkpoints/vae_model.pt",
-        beta_max=1.0,
-        kl_warmup_epochs=20,
+        beta_max=3.0,
+        kl_warmup_epochs=30,
     )
 
     df = pd.read_csv(csv_file, parse_dates=["Date"])
