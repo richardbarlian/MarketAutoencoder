@@ -13,10 +13,10 @@ def ae_loss_with_decorrelation(
 ):
     """
     Multi-objective loss for autoencoder:
-    1. reconstruction: How well can we rebuild the input?
-    2. decorrelation: Are latent dimensions independent?
+    1. reconstruction: how well can we rebuild the input?
+    2. decorrelation: are latent dimensions independent?
     3. variance: Does each dimension have ~unit variance?
-    4. dead penalty: Are any dimensions collapsed (std < 0.1)?
+    4. dead penalty: are any dimensions collapsed (std < 0.1)?
     """
     recon_loss = nn.MSELoss()(recon, x)
 
@@ -117,7 +117,7 @@ def train(
         dropout=dropout,
     ).to(DEVICE)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-5)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=lr_reduce_factor, patience=lr_reduce_patience
     )
@@ -240,15 +240,15 @@ if __name__ == "__main__":
     ae_model, train_df_stats = train(
         csv_file,
         latent_dim=3,
-        hidden_dims=[10, 6],
-        dropout=0.0,
+        hidden_dims=[64, 32],
+        dropout=0.1,
         batch_size=32,
         lr=1e-4,
-        epochs=1000,
+        epochs=20_000,
         save_path="checkpoints/ae_model.pt",
-        lambda_decorr=0.5,
-        lambda_var=0.5,
-        lambda_dead=2.0,
+        lambda_decorr=1.0,
+        lambda_var=1.0,
+        lambda_dead=0.5,
     )
 
     df = pd.read_csv(csv_file, parse_dates=["Date"])

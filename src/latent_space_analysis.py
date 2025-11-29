@@ -38,11 +38,11 @@ features = full_dataset.X.to(DEVICE)
 
 # init model architecture
 input_dim = features.shape[1]
-model = AE(input_dim=input_dim, latent_dim=3, hidden_dims=[10, 6], dropout=0.0).to(
+model = AE(input_dim=input_dim, latent_dim=3, hidden_dims=[64, 32], dropout=0.1).to(
     DEVICE
 )
 
-checkpoint_path = "checkpoints/ae_model_RDV.pt"
+checkpoint_path = "checkpoints/ae_model.pt"
 model.load_state_dict(torch.load(checkpoint_path, map_location=DEVICE))
 model.eval()
 
