@@ -9,5 +9,5 @@ uv run -m src/clean_dataset.py # clean nans/duplicates from dataset
 uv run -m src/stack_returns.py # stack all ticker returns into one csv
 
 # training
-uv run -m src/train_vae.py # train the autoencoder to obtain latent state info
+uv run -m src/train_ae.py # train the autoencoder to obtain latent state info
 ```

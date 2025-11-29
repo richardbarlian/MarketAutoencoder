@@ -1,11 +1,53 @@
+import os
 import torch
+import pandas as pd
 import torch.nn as nn
 from torch.utils.data import DataLoader
-import pandas as pd
-import os
 
 from src.models.AE import AE
 from src.data.returns_dataset import ReturnsDataset
+
+
+def ae_loss_with_decorrelation(
+    recon, x, z, lambda_decorr=0.5, lambda_var=0.5, lambda_dead=2.0
+):
+    """
+    Multi-objective loss for autoencoder:
+    1. reconstruction: How well can we rebuild the input?
+    2. decorrelation: Are latent dimensions independent?
+    3. variance: Does each dimension have ~unit variance?
+    4. dead penalty: Are any dimensions collapsed (std < 0.1)?
+    """
+    recon_loss = nn.MSELoss()(recon, x)
+
+    # decorrelation
+    z_centered = z - z.mean(dim=0)
+    cov_matrix = torch.mm(z_centered.T, z_centered) / z.size(0)
+    decorr_loss = torch.sum(torch.abs(cov_matrix)) - torch.sum(
+        torch.abs(torch.diag(cov_matrix))
+    )
+
+    # variance penalty: push each dim toward std=1.0
+    variances = torch.var(z, dim=0)
+    var_penalty = torch.sum((variances - 1.0) ** 2)
+
+    # dead dimension penalty: penalty if any dim has std < 0.1
+    stds = torch.sqrt(variances + 1e-8)
+    dead_penalty = torch.sum(torch.relu(0.1 - stds))
+
+    total_loss = (
+        recon_loss
+        + lambda_decorr * decorr_loss
+        + lambda_var * var_penalty
+        + lambda_dead * dead_penalty
+    )
+    return (
+        total_loss,
+        recon_loss.item(),
+        decorr_loss.item(),
+        var_penalty.item(),
+        dead_penalty.item(),
+    )
 
 
 def train(
@@ -22,6 +64,9 @@ def train(
     early_stop_patience=5,
     lr_reduce_factor=0.5,
     lr_reduce_patience=3,
+    lambda_decorr=0.5,
+    lambda_var=0.5,
+    lambda_dead=2.0,
 ):
 
     # load data
@@ -73,7 +118,6 @@ def train(
     ).to(DEVICE)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    criterion = nn.MSELoss()
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=lr_reduce_factor, patience=lr_reduce_patience
     )
@@ -84,34 +128,74 @@ def train(
     for epoch in range(1, epochs + 1):
         model.train()
         train_loss = 0.0
+        train_recon = 0.0
+        train_decorr = 0.0
+        train_var = 0.0
+        train_dead = 0.0
 
         for batch in train_loader:
             batch = batch.to(DEVICE)
             optimizer.zero_grad()
-            recon, _ = model(batch)
-            loss = criterion(recon, batch)
+            recon, z = model(batch)
+            loss, recon_l, decorr_l, var_l, dead_l = ae_loss_with_decorrelation(
+                recon,
+                batch,
+                z,
+                lambda_decorr=lambda_decorr,
+                lambda_var=lambda_var,
+                lambda_dead=lambda_dead,
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
 
             train_loss += loss.item() * batch.size(0)
+            train_recon += recon_l * batch.size(0)
+            train_decorr += decorr_l * batch.size(0)
+            train_var += var_l * batch.size(0)
+            train_dead += dead_l * batch.size(0)
 
         # average per sample
         train_loss /= len(train_dataset)
+        train_recon /= len(train_dataset)
+        train_decorr /= len(train_dataset)
+        train_var /= len(train_dataset)
+        train_dead /= len(train_dataset)
 
         # validation
         val_loss_epoch = None
         if epoch >= val_start_epoch and epoch % 100 == 0:
             model.eval()
             val_loss = 0.0
+            val_recon = 0.0
+            val_decorr = 0.0
+            val_var = 0.0
+            val_dead = 0.0
+
             with torch.no_grad():
                 for batch in val_loader:
                     batch = batch.to(DEVICE)
-                    recon, _ = model(batch)
-                    loss = criterion(recon, batch)
+                    recon, z = model(batch)
+                    loss, recon_l, decorr_l, var_l, dead_l = ae_loss_with_decorrelation(
+                        recon,
+                        batch,
+                        z,
+                        lambda_decorr=lambda_decorr,
+                        lambda_var=lambda_var,
+                        lambda_dead=lambda_dead,
+                    )
                     val_loss += loss.item() * batch.size(0)
+                    val_recon += recon_l * batch.size(0)
+                    val_decorr += decorr_l * batch.size(0)
+                    val_var += var_l * batch.size(0)
+                    val_dead += dead_l * batch.size(0)
 
             val_loss_epoch = val_loss / len(val_dataset)
+            val_recon /= len(val_dataset)
+            val_decorr /= len(val_dataset)
+            val_var /= len(val_dataset)
+            val_dead /= len(val_dataset)
+
             scheduler.step(val_loss_epoch)
 
             # early stopping
@@ -131,10 +215,13 @@ def train(
         if epoch % 5 == 0 or epoch == 1:
             if val_loss_epoch is not None:
                 print(
-                    f"Epoch {epoch}/{epochs} | Train: {train_loss:.6f} | Val: {val_loss_epoch:.6f} | Patience:{epochs_no_improve}/5"
+                    f"Epoch {epoch}/{epochs} | Train: {train_loss:.4f} (R:{train_recon:.4f}, D:{train_decorr:.4f}, V:{train_var:.4f}, DEAD:{train_dead:.4f}) | "
+                    f"Val: {val_loss_epoch:.4f} (R:{val_recon:.4f}, D:{val_decorr:.4f}, V:{val_var:.4f}, DEAD:{val_dead:.4f}) | Patience: {epochs_no_improve}/5"
                 )
             else:
-                print(f"Epoch {epoch}/{epochs} | Train: {train_loss:.6f}")
+                print(
+                    f"Epoch {epoch}/{epochs} | Train: {train_loss:.4f} | R:{train_recon:.4f} | D:{train_decorr:.4f} | V:{train_var:.4f} | DEAD:{train_dead:.4f}"
+                )
 
     model.load_state_dict(torch.load(save_path))
     print(f"Training finished. Best model saved to {save_path}")
@@ -153,12 +240,15 @@ if __name__ == "__main__":
     ae_model, train_df_stats = train(
         csv_file,
         latent_dim=3,
-        hidden_dims=[64, 32],
-        dropout=0.3,  # increased dropout to reduce overfitting
+        hidden_dims=[10, 6],
+        dropout=0.0,
         batch_size=32,
         lr=1e-4,
         epochs=1000,
         save_path="checkpoints/ae_model.pt",
+        lambda_decorr=0.5,
+        lambda_var=0.5,
+        lambda_dead=2.0,
     )
 
     df = pd.read_csv(csv_file, parse_dates=["Date"])
