@@ -53,6 +53,8 @@ def ae_loss_with_decorrelation(
 def train(
     csv_file,
     tickers=None,
+    train_end_date="2023-12-31",  # NEW: temporal cutoff for training
+    val_end_date="2024-06-30",  # NEW: validation period end
     latent_dim=3,
     hidden_dims=[64, 32],
     dropout=0.2,
@@ -69,22 +71,44 @@ def train(
     lambda_dead=2.0,
 ):
 
-    # load data
-    df = pd.read_csv(
-        csv_file,
-        parse_dates=(
-            ["Date"] if "Date" in pd.read_csv(csv_file, nrows=1).columns else None
-        ),
-    )
-    if tickers:
-        df = df[tickers]
-    else:
-        df = df.drop(columns=["Date"], errors="ignore")
+    # load data with dates
+    df_full = pd.read_csv(csv_file, parse_dates=["Date"])
 
-    # split train/val before normalization
-    n_val = int(len(df) * 0.2)
-    train_df = df.iloc[:-n_val].copy()
-    val_df = df.iloc[-n_val:].copy()
+    # store dates before filtering
+    dates = df_full["Date"].copy()
+
+    # filter to selected tickers
+    if tickers:
+        # keep Date column for temporal split
+        df = df_full[["Date"] + tickers].copy()
+    else:
+        df = df_full.copy()
+
+    # temporal split: split by date instead of random sampling
+    train_end = pd.to_datetime(train_end_date)
+    val_end = pd.to_datetime(val_end_date)
+
+    train_mask = df["Date"] <= train_end
+    val_mask = (df["Date"] > train_end) & (df["Date"] <= val_end)
+
+    train_df_with_dates = df[train_mask].copy()
+    val_df_with_dates = df[val_mask].copy()
+
+    # print date ranges for verification
+    print("\nTemporal split configuration:")
+    print(
+        f"  Training period:   {train_df_with_dates['Date'].min()} to {train_df_with_dates['Date'].max()}"
+    )
+    print(f"    Total days: {len(train_df_with_dates)}")
+    print(
+        f"  Validation period: {val_df_with_dates['Date'].min()} to {val_df_with_dates['Date'].max()}"
+    )
+    print(f"    Total days: {len(val_df_with_dates)}")
+    print(f"  Test period (held out): {val_end} onwards")
+
+    # remove Date column before creating datasets
+    train_df = train_df_with_dates.drop(columns=["Date"])
+    val_df = val_df_with_dates.drop(columns=["Date"])
 
     # create training dataset and get its normalization stats
     train_dataset = ReturnsDataset(train_df, rolling_window=60, is_train=True)
@@ -95,6 +119,7 @@ def train(
     )
 
     # print diagnostics
+    print(f"\nDataset shapes after rolling window:")
     print(f"Train data shape: {train_dataset.X.shape}")
     print(f"Val data shape: {val_dataset.X.shape}")
     print(
@@ -104,7 +129,9 @@ def train(
     print(
         f"Train data mean/std: {train_dataset.X.mean():.3f} / {train_dataset.X.std():.3f}"
     )
-    print(f"Val data mean/std: {val_dataset.X.mean():.3f} / {val_dataset.X.std():.3f}")
+    print(
+        f"Val data mean/std: {val_dataset.X.mean():.3f} / {val_dataset.X.std():.3f}\n"
+    )
 
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
@@ -224,7 +251,7 @@ def train(
                 )
 
     model.load_state_dict(torch.load(save_path))
-    print(f"Training finished. Best model saved to {save_path}")
+    print(f"\nTraining finished. Best model saved to {save_path}")
 
     # return train_stats for use in inference
     return model, train_dataset.train_stats
@@ -232,39 +259,36 @@ def train(
 
 if __name__ == "__main__":
     DEVICE = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-    print(f"Using device: {DEVICE}")
+    print(f"Using device: {DEVICE}\n")
 
     csv_file = "dataset/daily_returns_stacked.csv"
     os.makedirs("checkpoints", exist_ok=True)
 
+    df_full = pd.read_csv(csv_file, parse_dates=["Date"])
+
+    # get all tickers except SPY for training
+    all_columns = df_full.columns.tolist()
+    if "Date" in all_columns:
+        all_columns.remove("Date")
+    if "SPY" in all_columns:
+        all_columns.remove("SPY")
+        print(f"Excluding SPY from training: training on {len(all_columns)} tickers")
+        # print(f"Tickers: {all_columns}\n")
+
     ae_model, train_df_stats = train(
         csv_file,
+        tickers=all_columns,
+        train_end_date="2023-12-31",  # train on data up to end of 2023
+        val_end_date="2024-06-30",  # validate on first half of 2024
+        # test period: July 2024 onwards (held out completely)
         latent_dim=3,
-        hidden_dims=[64, 32],
-        dropout=0.1,
-        batch_size=32,
+        hidden_dims=[32, 16],
+        dropout=0.2,
+        batch_size=64,
         lr=1e-4,
         epochs=20_000,
-        save_path="checkpoints/ae_model.pt",
+        save_path="checkpoints/ae_model_temporal.pt",
         lambda_decorr=1.0,
         lambda_var=1.0,
         lambda_dead=0.5,
     )
-
-    df = pd.read_csv(csv_file, parse_dates=["Date"])
-    if "Date" in df.columns:
-        df_features = df.drop(columns=["Date"])
-    else:
-        df_features = df.copy()
-
-    # use the ReturnsDataset with train_df stats for consistent normalization
-    full_dataset = ReturnsDataset(
-        df_features, rolling_window=60, train_stats=train_df_stats, is_train=False
-    )
-    features = full_dataset.X.to(DEVICE)
-
-    ae_model.eval()
-    with torch.no_grad():
-        _, latent_vectors = ae_model(features)
-    latent_vectors = latent_vectors.cpu().numpy()
-    print("Latent vectors shape:", latent_vectors.shape)

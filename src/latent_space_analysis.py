@@ -15,34 +15,39 @@ print(f"Using device: {DEVICE}")
 
 os.makedirs("graphs", exist_ok=True)
 
-# get train_stats
+EXCLUDED_TICKER = "SPY"
 csv_file = "dataset/daily_returns_stacked.csv"
+checkpoint_path = "checkpoints/ae_model_temporal.pt"
+
+# get train_stats
 df = pd.read_csv(csv_file, parse_dates=["Date"])
 
 if "Date" in df.columns:
-    df_features = df.drop(columns=["Date"])
+    df_features_full = df.drop(columns=["Date"])
 else:
-    df_features = df.copy()
+    df_features_full = df.copy()
 
-n_val = int(len(df_features) * 0.2)
-train_df = df_features.iloc[:-n_val].copy()
+# filter out the SPY column to match the model's input dimension (15 assets)
+df_features_filtered = df_features_full.drop(columns=[EXCLUDED_TICKER], errors="ignore")
+
+n_val = int(len(df_features_filtered) * 0.2)
+train_df = df_features_filtered.iloc[:-n_val].copy()
 
 train_dataset = ReturnsDataset(train_df, rolling_window=60, is_train=True)
 train_stats = train_dataset.train_stats
 
 # create full dataset with training stats
 full_dataset = ReturnsDataset(
-    df_features, rolling_window=60, train_stats=train_stats, is_train=False
+    df_features_filtered, rolling_window=60, train_stats=train_stats, is_train=False
 )
 features = full_dataset.X.to(DEVICE)
 
 # init model architecture
 input_dim = features.shape[1]
-model = AE(input_dim=input_dim, latent_dim=3, hidden_dims=[64, 32], dropout=0.1).to(
+model = AE(input_dim=input_dim, latent_dim=3, hidden_dims=[32, 16], dropout=0.2).to(
     DEVICE
 )
 
-checkpoint_path = "checkpoints/ae_model.pt"
 model.load_state_dict(torch.load(checkpoint_path, map_location=DEVICE))
 model.eval()
 
@@ -77,7 +82,7 @@ scatter = plt.scatter(
     s=10,
 )
 plt.colorbar(scatter, label="Time (days)")
-plt.title("Latent Space Trajectory Over Time")
+plt.title("Latent Space Trajectory Over Time (t-SNE)")
 plt.xlabel("t-SNE Dimension 1")
 plt.ylabel("t-SNE Dimension 2")
 plt.tight_layout()
