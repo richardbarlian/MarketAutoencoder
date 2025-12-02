@@ -12,7 +12,7 @@ from scipy.stats import chi2_contingency
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 csv_file = "dataset/daily_returns_stacked.csv"
-checkpoint_path = "checkpoints/ae_model_temporal.pt"
+checkpoint_path = "checkpoints/ae_model_temporal_v2.pt"
 
 ROLLING_WINDOW = 60
 LATENT_DIM = 3
@@ -61,7 +61,7 @@ train_stats = train_dataset.train_stats
 model = AE(
     input_dim=len(training_tickers),
     latent_dim=LATENT_DIM,
-    hidden_dims=[32, 16],
+    hidden_dims=[64, 32],
     dropout=0.2,
 ).to(DEVICE)
 model.load_state_dict(

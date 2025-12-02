@@ -6,6 +6,7 @@ from torch.utils.data import DataLoader
 
 from src.models.AE import AE
 from src.data.returns_dataset import ReturnsDataset
+from src.utils import set_seed
 
 
 def ae_loss_with_decorrelation(
@@ -261,6 +262,9 @@ if __name__ == "__main__":
     DEVICE = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     print(f"Using device: {DEVICE}\n")
 
+    SEED = 42
+    set_seed(SEED)
+
     csv_file = "dataset/daily_returns_stacked.csv"
     os.makedirs("checkpoints", exist_ok=True)
 
@@ -282,13 +286,13 @@ if __name__ == "__main__":
         val_end_date="2024-06-30",  # validate on first half of 2024
         # test period: July 2024 onwards (held out completely)
         latent_dim=3,
-        hidden_dims=[32, 16],
+        hidden_dims=[64, 32],  # Increased capacity
         dropout=0.2,
         batch_size=64,
         lr=1e-4,
         epochs=20_000,
-        save_path="checkpoints/ae_model_temporal.pt",
-        lambda_decorr=1.0,
+        save_path="checkpoints/ae_model_temporal_v2.pt",
+        lambda_decorr=2.0,  # Pushing harder for independence
         lambda_var=1.0,
         lambda_dead=0.5,
     )

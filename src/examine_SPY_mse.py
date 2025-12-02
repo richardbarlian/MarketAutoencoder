@@ -9,7 +9,7 @@ from src.data.returns_dataset import ReturnsDataset
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 csv_file = "dataset/daily_returns_stacked.csv"
-checkpoint_path = "checkpoints/ae_model_temporal.pt"
+checkpoint_path = "checkpoints/ae_model_temporal_v2.pt"
 
 ROLLING_WINDOW = 60
 LATENT_DIM = 3
@@ -58,8 +58,8 @@ print(f"  Total training days: {len(train_df_no_spy)}")
 model = AE(
     input_dim=len(training_tickers),
     latent_dim=LATENT_DIM,
-    hidden_dims=[32, 16],
-    dropout=0.1,
+    hidden_dims=[64, 32],
+    dropout=0.2,
 ).to(DEVICE)
 model.load_state_dict(
     torch.load(checkpoint_path, map_location=DEVICE, weights_only=True)
