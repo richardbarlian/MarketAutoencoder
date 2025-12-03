@@ -9,45 +9,85 @@ from src.data.returns_dataset import ReturnsDataset
 from src.utils import set_seed
 
 
-def ae_loss_with_decorrelation(
-    recon, x, z, lambda_decorr=0.5, lambda_var=0.5, lambda_dead=2.0
+def ae_loss(
+    recon,
+    x,
+    z,
+    centroids,
+    lambda_decorr=0.5,
+    lambda_var=0.5,
+    lambda_dead=2.0,
+    lambda_cluster=1.0,
 ):
     """
-    Multi-objective loss for autoencoder:
-    1. reconstruction: how well can we rebuild the input?
-    2. decorrelation: are latent dimensions independent?
-    3. variance: Does each dimension have ~unit variance?
-    4. dead penalty: are any dimensions collapsed (std < 0.1)?
+    Multi-objective loss including Clustering (IDEC):
+    1. Reconstruction
+    2. Decorrelation, Variance, Dead Penalty (Latent Regularization)
+    3. Clustering (KL Divergence Loss)
     """
-    recon_loss = nn.MSELoss()(recon, x)
+    # --- 1. Existing AE Losses ---
+    recon_loss = nn.MSELoss(reduction="mean")(recon, x)
 
-    # decorrelation
+    # Decorrelation Loss
     z_centered = z - z.mean(dim=0)
     cov_matrix = torch.mm(z_centered.T, z_centered) / z.size(0)
     decorr_loss = torch.sum(torch.abs(cov_matrix)) - torch.sum(
         torch.abs(torch.diag(cov_matrix))
     )
 
-    # variance penalty: push each dim toward std=1.0
+    # Variance and Dead Penalties
     variances = torch.var(z, dim=0)
     var_penalty = torch.sum((variances - 1.0) ** 2)
-
-    # dead dimension penalty: penalty if any dim has std < 0.1
     stds = torch.sqrt(variances + 1e-8)
     dead_penalty = torch.sum(torch.relu(0.1 - stds))
 
+    # --- 2. New Clustering Loss Component (Based on IDEC) ---
+
+    # Calculate Q (Soft Assignment using Student's t-distribution)
+    # alpha is typically set to 1.0 for the T-distribution kernel
+    alpha = 1.0
+
+    # Calculate squared Euclidean distance: ||z_i - mu_j||^2
+    # Unsqueeze(1) makes z shape [Batch, 1, Latent], unsqueeze(0) makes centroids [1, Num_Clusters, Latent]
+    dist_sq = torch.sum(torch.pow(z.unsqueeze(1) - centroids.unsqueeze(0), 2), dim=2)
+
+    # Calculate Q_num: (1 + dist_sq / alpha)**(-(alpha+1)/2)
+    Q_num = torch.pow((1.0 + dist_sq / alpha), -(alpha + 1.0) / 2.0)
+
+    # Q_den: Sum of Q_num across all clusters
+    Q_den = torch.sum(Q_num, dim=1, keepdim=True)
+    Q = Q_num / Q_den  # Shape: [Batch_Size, Num_Clusters]
+
+    # Calculate P (Target Distribution - Puts more emphasis on high-confidence assignments)
+    # P_num: Q^2 / sum(Q) over the batch (approximates the total cluster frequency)
+    P_num = Q.pow(2) / torch.sum(Q, dim=0, keepdim=True)
+
+    # P_den: Sum of P_num across all clusters
+    P_den = torch.sum(P_num, dim=1, keepdim=True)
+    P = P_num / P_den  # Shape: [Batch_Size, Num_Clusters]
+
+    # KL Divergence Loss: D_KL(P || Q)
+    # nn.KLDivLoss expects log-probabilities for the first argument, so we use log(Q)
+    # Note: reduction='batchmean' divides by batch size.
+    cluster_loss = nn.KLDivLoss(reduction="batchmean")(torch.log(Q + 1e-8), P)
+
+    # --- 3. Total Loss ---
     total_loss = (
         recon_loss
         + lambda_decorr * decorr_loss
         + lambda_var * var_penalty
         + lambda_dead * dead_penalty
+        + lambda_cluster * cluster_loss  # <--- New Clustering Component
     )
+
+    # Return all loss components for logging
     return (
         total_loss,
         recon_loss.item(),
         decorr_loss.item(),
         var_penalty.item(),
         dead_penalty.item(),
+        cluster_loss.item(),
     )
 
 
@@ -70,10 +110,12 @@ def train(
     lambda_decorr=0.5,
     lambda_var=0.5,
     lambda_dead=2.0,
+    lambda_cluster=1.0,
 ):
-
     # load data with dates
     df_full = pd.read_csv(csv_file, parse_dates=["Date"])
+
+    CLUSTER_LOSS_START_EPOCH = 20  # Start applying clustering loss after 500 epochs
 
     # store dates before filtering
     dates = df_full["Date"].copy()
@@ -160,18 +202,27 @@ def train(
         train_decorr = 0.0
         train_var = 0.0
         train_dead = 0.0
+        train_cluster = 0.0
+
+        # Determine if clustering loss should be active
+        cluster_active = epoch >= CLUSTER_LOSS_START_EPOCH
 
         for batch in train_loader:
             batch = batch.to(DEVICE)
             optimizer.zero_grad()
             recon, z = model(batch)
-            loss, recon_l, decorr_l, var_l, dead_l = ae_loss_with_decorrelation(
+
+            lambda_c = lambda_cluster if cluster_active else 0.0
+
+            loss, recon_l, decorr_l, var_l, dead_l, cluster_l = ae_loss(
                 recon,
                 batch,
                 z,
+                model.cluster_centroids,
                 lambda_decorr=lambda_decorr,
                 lambda_var=lambda_var,
                 lambda_dead=lambda_dead,
+                lambda_cluster=lambda_c,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -182,6 +233,7 @@ def train(
             train_decorr += decorr_l * batch.size(0)
             train_var += var_l * batch.size(0)
             train_dead += dead_l * batch.size(0)
+            train_cluster += cluster_l * batch.size(0)
 
         # average per sample
         train_loss /= len(train_dataset)
@@ -189,6 +241,7 @@ def train(
         train_decorr /= len(train_dataset)
         train_var /= len(train_dataset)
         train_dead /= len(train_dataset)
+        train_cluster /= len(train_dataset)
 
         # validation
         val_loss_epoch = None
@@ -199,30 +252,38 @@ def train(
             val_decorr = 0.0
             val_var = 0.0
             val_dead = 0.0
+            val_cluster = 0.0
 
             with torch.no_grad():
                 for batch in val_loader:
                     batch = batch.to(DEVICE)
                     recon, z = model(batch)
-                    loss, recon_l, decorr_l, var_l, dead_l = ae_loss_with_decorrelation(
+
+                    lambda_c = lambda_cluster if cluster_active else 0.0
+
+                    loss, recon_l, decorr_l, var_l, dead_l, cluster_l = ae_loss(
                         recon,
                         batch,
                         z,
+                        model.cluster_centroids,
                         lambda_decorr=lambda_decorr,
                         lambda_var=lambda_var,
                         lambda_dead=lambda_dead,
+                        lambda_cluster=lambda_c,
                     )
                     val_loss += loss.item() * batch.size(0)
                     val_recon += recon_l * batch.size(0)
                     val_decorr += decorr_l * batch.size(0)
                     val_var += var_l * batch.size(0)
                     val_dead += dead_l * batch.size(0)
+                    val_dead += cluster_l * batch.size(0)
 
             val_loss_epoch = val_loss / len(val_dataset)
             val_recon /= len(val_dataset)
             val_decorr /= len(val_dataset)
             val_var /= len(val_dataset)
             val_dead /= len(val_dataset)
+            val_cluster /= len(val_dataset)
 
             scheduler.step(val_loss_epoch)
 
@@ -243,12 +304,12 @@ def train(
         if epoch % 5 == 0 or epoch == 1:
             if val_loss_epoch is not None:
                 print(
-                    f"Epoch {epoch}/{epochs} | Train: {train_loss:.4f} (R:{train_recon:.4f}, D:{train_decorr:.4f}, V:{train_var:.4f}, DEAD:{train_dead:.4f}) | "
-                    f"Val: {val_loss_epoch:.4f} (R:{val_recon:.4f}, D:{val_decorr:.4f}, V:{val_var:.4f}, DEAD:{val_dead:.4f}) | Patience: {epochs_no_improve}/5"
+                    f"Epoch {epoch}/{epochs} | Train: {train_loss:.4f} (R:{train_recon:.4f}, D:{train_decorr:.4f}, V:{train_var:.4f}, DEAD:{train_dead:.4f}, C:{train_cluster:.4f}) | "
+                    f"Val: {val_loss_epoch:.4f} (R:{val_recon:.4f}, D:{val_decorr:.4f}, V:{val_var:.4f}, DEAD:{val_dead:.4f}, C:{val_cluster:.4f}) | Patience: {epochs_no_improve}/5"
                 )
             else:
                 print(
-                    f"Epoch {epoch}/{epochs} | Train: {train_loss:.4f} | R:{train_recon:.4f} | D:{train_decorr:.4f} | V:{train_var:.4f} | DEAD:{train_dead:.4f}"
+                    f"Epoch {epoch}/{epochs} | Train: {train_loss:.4f} | R:{train_recon:.4f} | D:{train_decorr:.4f} | V:{train_var:.4f} | DEAD:{train_dead:.4f} | C:{train_cluster:.4f}"
                 )
 
     model.load_state_dict(torch.load(save_path))
@@ -286,13 +347,14 @@ if __name__ == "__main__":
         val_end_date="2024-06-30",  # validate on first half of 2024
         # test period: July 2024 onwards (held out completely)
         latent_dim=3,
-        hidden_dims=[64, 32],  # Increased capacity
-        dropout=0.2,
+        hidden_dims=[64, 32],  # increased capacity
+        dropout=0.1,
         batch_size=64,
         lr=1e-4,
         epochs=20_000,
-        save_path="checkpoints/ae_model_temporal_v2.pt",
-        lambda_decorr=2.0,  # Pushing harder for independence
+        save_path="checkpoints/ae_model_cluster.pt",
+        lambda_decorr=2.0,  # push harder for independence
         lambda_var=1.0,
         lambda_dead=0.5,
+        lambda_cluster=1.0
     )

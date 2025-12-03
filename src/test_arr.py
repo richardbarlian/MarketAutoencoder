@@ -12,7 +12,7 @@ from scipy.stats import chi2_contingency
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 csv_file = "dataset/daily_returns_stacked.csv"
-checkpoint_path = "checkpoints/ae_model_temporal_v2.pt"
+checkpoint_path = "checkpoints/ae_model.pt"
 
 ROLLING_WINDOW = 60
 LATENT_DIM = 3
