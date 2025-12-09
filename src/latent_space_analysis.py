@@ -19,7 +19,7 @@ os.makedirs("graphs", exist_ok=True)
 
 EXCLUDED_TICKER = "SPY"
 CSV_FILE = "dataset/daily_returns_stacked.csv"
-CHECKPOINT_PATH = "checkpoints/ae_model_last.pt"
+CHECKPOINT_PATH = "checkpoints/ae_model_cluster.pt"
 ROLLING_WINDOW = 60
 ROLLING_WINDOW_SHORT = 20
 
@@ -48,7 +48,7 @@ dates = df["Date"].iloc[-n_samples:].reset_index(drop=True)
 
 # load model
 input_dim = features.shape[1]
-model = AE(input_dim=input_dim, latent_dim=3, hidden_dims=[64, 32], dropout=0.1).to(
+model = AE(input_dim=input_dim, num_clusters=3, latent_dim=3, hidden_dims=[64, 32], dropout=0.1).to(
     DEVICE
 )
 model.load_state_dict(torch.load(CHECKPOINT_PATH, map_location=DEVICE))

@@ -12,7 +12,7 @@ from scipy.stats import chi2_contingency
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 csv_file = "dataset/daily_returns_stacked.csv"
-checkpoint_path = "checkpoints/ae_model.pt"
+checkpoint_path = "checkpoints/ae_model_cluster.pt"
 
 ROLLING_WINDOW = 60
 LATENT_DIM = 3
@@ -60,6 +60,7 @@ train_stats = train_dataset.train_stats
 # load model
 model = AE(
     input_dim=len(training_tickers),
+    num_clusters=3,
     latent_dim=LATENT_DIM,
     hidden_dims=[64, 32],
     dropout=0.2,
@@ -179,10 +180,7 @@ if len(high_mse_df) > 0:
     chi2, p_value, dof, expected = chi2_contingency(contingency_table)
     print(f"   Chi-square test p-value: {p_value:.6f}")
 
-# --------------------------------------------------------------------------
-# Roc analysis
-# --------------------------------------------------------------------------
-
+# ROC analysis
 print("\n3. ROC Analysis")
 
 y_true = analysis_df["VIX_spike_next_day"].values
@@ -193,10 +191,7 @@ if len(np.unique(y_true)) > 1:
     print(f"   AUC: {auc:.4f}")
     print(f"   Improvement over random: {(auc - 0.5) / 0.5 * 100:.1f}%")
 
-# --------------------------------------------------------------------------
-# Bootstrap confidence intervals
-# --------------------------------------------------------------------------
-
+# bootstrap confidence intervals
 print("\n4. Bootstrap Confidence Intervals (1000 iterations)")
 
 
@@ -230,10 +225,7 @@ if len(np.unique(y_true)) > 1:
     if ci_lower > 0.5:
         print(f"   Result: Confidence interval excludes random performance")
 
-# --------------------------------------------------------------------------
-# Permutation test for correlation
-# --------------------------------------------------------------------------
-
+# permutation test for correlation
 print("\n5. Permutation Test for Lead Correlation (10,000 iterations)")
 
 observed_corr = analysis_df["MSE_t"].corr(analysis_df["VIX"].shift(-1))
@@ -254,10 +246,7 @@ print(f"   Observed correlation: {observed_corr:.4f}")
 print(f"   Mean random correlation: {random_corrs.mean():.4f}")
 print(f"   P-value: {p_value_corr:.6f}")
 
-# --------------------------------------------------------------------------
-# Temporal stability check
-# --------------------------------------------------------------------------
-
+# temporal stability check
 print("\n6. Temporal Stability Check")
 
 midpoint = len(analysis_df) // 2
@@ -290,10 +279,7 @@ if len(high_mse_2) > 0:
     spike_rate_low_2 = low_mse_2["VIX_spike_next_day"].mean()
     print(f"      Lift: {spike_rate_high_2/spike_rate_low_2:.2f}x")
 
-# --------------------------------------------------------------------------
-# Threshold sensitivity analysis
-# --------------------------------------------------------------------------
-
+# threshold sensitivity analysis
 print("\n7. Threshold Sensitivity Analysis")
 
 thresholds_to_test = [2.0, 2.5, 3.0, 3.5]
@@ -423,7 +409,7 @@ else:
 
 # predictive power comparison
 fig4, ax4 = plt.subplots(figsize=(7, 5))
-plot_title_4 = "4. Predictive Power: High ARR-SPY vs Low ARR-SPY"
+plot_title_4 = "Predictive Power: High ARR-SPY vs Low ARR-SPY"
 
 categories = ["High ARR-SPY", "Low ARR-SPY"]
 spike_rates = [vix_spike_rate_high_mse, vix_spike_rate_low_mse]
